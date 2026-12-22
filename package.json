@@ -1,0 +1,1 @@
+{"dependencies":{"adm-zip":"^0.5.18"},"description":"Bot Telegram RevinzaBotz untuk build APK Flutter lewat GitHub Actions","engines":{"node":">=18"},"main":"index.js","name":"revinzabotz-buildapk-tele","scripts":{"start":"node index.js"},"version":"1.0.0"}
