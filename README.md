@@ -29,19 +29,24 @@ repo GitHub `ZeusSync/build-apk`, GitHub Actions build `flutter build apk
    ```
 
 6. **Build**: kirim zip project Flutter ke bot dengan caption `/buildapk`,
-   atau reply zip-nya dengan `/buildapk`.
+   reply zip-nya dengan `/buildapk`, atau pakai link zip langsung:
+   `/buildapk https://contoh.com/project.zip`.
 
 ## Perintah
 
 - `/start` — menu
 - `/ping` — cek bot hidup
-- `/buildapk` — reply/kirim zip project Flutter
+- `/buildapk` — reply/kirim zip project Flutter (maks 20 MB)
+- `/buildapk <url zip>` — build dari link download zip langsung (maks 200 MB)
 
 ## Catatan
 
 - Zip harus berisi `pubspec.yaml`, folder `android/`, dan `lib/*.dart`
   (boleh di dalam satu folder pembungkus).
-- Batas Bot API Telegram: download zip maks 20 MB, kirim APK maks 50 MB.
+- Batas Bot API Telegram: download zip dari chat maks 20 MB, kirim APK maks
+  50 MB. Zip lebih besar dari 20 MB upload dulu ke hosting/file sharing yang
+  punya link download langsung, lalu pakai `/buildapk <url zip>` (maks
+  200 MB). Link halaman web (bukan file zip langsung) akan ditolak.
 - APK hasil build ditandatangani kunci debug (standar Flutter release tanpa
   keystore sendiri), cukup untuk tes/install langsung.
 - Satu build per chat; build lain menunggu giliran chat masing-masing.
