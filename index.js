@@ -1,10 +1,13 @@
+const fs = require('fs')
 const config = require('./config')
 const { validateFlutterZip, extractApk } = require('./lib/validate')
 const { GitHub } = require('./lib/github')
 
 let botUsername = ''
 
-const API = `https://api.telegram.org/bot${config.telegramToken}`
+const BOT_API_URL = String(config.botApiUrl || 'https://api.telegram.org').replace(/\/+$/, '')
+const API = `${BOT_API_URL}/bot${config.telegramToken}`
+const mb = bytes => Math.round(bytes / 1024 / 1024)
 const building = new Set() // chat yang sedang build, satu-satu
 
 async function tg(method, body) {
@@ -42,14 +45,27 @@ async function sendDocument(chatId, fileName, buffer, caption, replyTo) {
   return data.result
 }
 
-async function downloadFile(fileId) {
-  const file = await tg('getFile', { file_id: fileId })
-  if (!file.file_path) throw new Error('File terlalu besar untuk Bot API Telegram (maks 20 MB).')
-  const url = `https://api.telegram.org/file/bot${config.telegramToken}/${file.file_path}`
-  const res = await fetch(url)
-  if (!res.ok) throw new Error(`Gagal download file dari Telegram (${res.status}).`)
-  const buffer = Buffer.from(await res.arrayBuffer())
-  if (buffer.length > config.limits.maxZipBytes) throw new Error('Zip terlalu besar, maks 20 MB.')
+async function downloadFile(fileId, options = {}) {
+  const apiUrl = String(options.botApiUrl || BOT_API_URL).replace(/\/+$/, '')
+  const token = options.token || config.telegramToken
+  const maxBytes = options.maxBytes || config.limits.maxZipBytes
+  const fetchImpl = options.fetchImpl || fetch
+  const file = options.file || await tg('getFile', { file_id: fileId })
+  if (!file.file_path) {
+    throw new Error(`File terlalu besar untuk Bot API Telegram (maks ${mb(maxBytes)} MB).`)
+  }
+  let buffer
+  // Local Bot API Server mode --local mengembalikan path absolut di disk
+  // server yang sama, jadi file dibaca langsung tanpa download HTTP.
+  if (file.file_path.startsWith('/') && fs.existsSync(file.file_path)) {
+    buffer = fs.readFileSync(file.file_path)
+  } else {
+    const url = `${apiUrl}/file/bot${token}/${file.file_path}`
+    const res = await fetchImpl(url)
+    if (!res.ok) throw new Error(`Gagal download file dari Telegram (${res.status}).`)
+    buffer = Buffer.from(await res.arrayBuffer())
+  }
+  if (buffer.length > maxBytes) throw new Error(`Zip terlalu besar, maks ${mb(maxBytes)} MB.`)
   return buffer
 }
 
@@ -187,15 +203,18 @@ async function handleBuildApk(msg) {
   if (!zipUrl && !doc) {
     return reply(
       'Reply file zip project Flutter dengan /buildapk,\n' +
-      'kirim zip-nya dengan caption /buildapk (maks 20 MB),\n' +
+      `kirim zip-nya dengan caption /buildapk (maks ${mb(config.limits.maxZipBytes)} MB),\n` +
       'atau pakai link: /buildapk https://contoh.com/project.zip (maks 200 MB).'
     )
   }
   if (doc && !/\.zip$/i.test(doc.file_name || '')) return reply('File harus .zip project Flutter.')
   if (doc && doc.file_size && doc.file_size > config.limits.maxZipBytes) {
     return reply(
-      `Zip terlalu besar, maks ${Math.round(config.limits.maxZipBytes / 1024 / 1024)} MB (batas Bot API Telegram).\n` +
-      'Upload zip-nya ke hosting lalu pakai: /buildapk <url zip> (maks 200 MB).'
+      `Zip terlalu besar, maks ${mb(config.limits.maxZipBytes)} MB (batas Bot API Telegram).\n` +
+      (config.isLocalBotApi
+        ? 'Kecilkan zip-nya dulu ya.'
+        : 'Upload zip-nya ke hosting lalu pakai: /buildapk <url zip> (maks 200 MB), ' +
+          'atau pakai Local Bot API Server (lihat README).')
     )
   }
 
@@ -232,8 +251,8 @@ async function handleBuildApk(msg) {
     await reply('Build selesai, mengambil APK...')
     const artifactZip = await gh.downloadArtifact(run.id, buildId)
     const apk = extractApk(artifactZip)
-    if (apk.content.length > 50 * 1024 * 1024) {
-      return reply(`APK jadi tapi ukurannya ${Math.round(apk.content.length / 1024 / 1024)} MB, lewat batas kirim Telegram 50 MB.\n${run.html_url}`)
+    if (apk.content.length > config.limits.maxApkBytes) {
+      return reply(`APK jadi tapi ukurannya ${mb(apk.content.length)} MB, lewat batas kirim Telegram ${mb(config.limits.maxApkBytes)} MB.\n${run.html_url}`)
     }
     await sendDocument(
       chatId,
@@ -257,7 +276,7 @@ async function handleMessage(msg) {
     await sendText(
       msg.chat.id,
       `${config.botName} Build APK\n\n` +
-      '/buildapk - reply zip project Flutter (maks 20 MB), APK dikirim balik\n' +
+      `/buildapk - reply zip project Flutter (maks ${mb(config.limits.maxZipBytes)} MB), APK dikirim balik (maks ${mb(config.limits.maxApkBytes)} MB)\n` +
       '/buildapk <url zip> - build dari link zip langsung (maks 200 MB)\n' +
       '/ping - cek bot hidup',
       msg.message_id
@@ -275,7 +294,7 @@ async function main() {
   const me = await tg('getMe')
   botUsername = me.username || ''
   await tg('deleteWebhook', { drop_pending_updates: true }).catch(() => {})
-  console.log(`${config.botName} (Telegram @${me.username}) terhubung.`)
+  console.log(`${config.botName} (Telegram @${me.username}) terhubung via ${config.isLocalBotApi ? 'Local Bot API Server' : 'cloud'} ${BOT_API_URL}.`)
   let offset = 0
   for (;;) {
     try {
@@ -298,4 +317,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { commandOf, argOf, parseZipUrl, downloadUrlZip, URL_ZIP_MAX_BYTES, getDocument, handleMessage, handleBuildApk, _setBotUsername: u => { botUsername = u } }
+module.exports = { commandOf, argOf, parseZipUrl, downloadUrlZip, downloadFile, URL_ZIP_MAX_BYTES, BOT_API_URL, getDocument, handleMessage, handleBuildApk, _setBotUsername: u => { botUsername = u } }
