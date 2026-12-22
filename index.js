@@ -53,6 +53,106 @@ async function downloadFile(fileId) {
   return buffer
 }
 
+const URL_ZIP_MAX_BYTES = 200 * 1024 * 1024 // /buildapk <url zip>
+
+// Host lokal/privat ditolak supaya URL tidak dipakai menembak jaringan server.
+function isPrivateHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '')
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true
+  if (host === '::1' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) return true
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (!m) return false
+  const [a, b] = [Number(m[1]), Number(m[2])]
+  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+}
+
+function parseZipUrl(raw) {
+  let url
+  try { url = new URL(String(raw || '').trim()) } catch { return null }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  return url
+}
+
+// Download zip dari URL langsung (bypass batas 20 MB Bot API Telegram),
+// maks 200 MB, streaming supaya file kegedean berhenti di tengah jalan.
+async function downloadUrlZip(rawUrl, options = {}) {
+  const maxBytes = options.maxBytes || URL_ZIP_MAX_BYTES
+  const fetchImpl = options.fetchImpl || fetch
+  let url = parseZipUrl(rawUrl)
+  if (!url) throw new Error('URL tidak valid. Pakai link langsung file .zip (http/https).')
+
+  for (let hop = 0; hop <= 5; hop++) {
+    if (!options.allowPrivate && isPrivateHost(url.hostname)) {
+      throw new Error('URL host lokal/privat tidak boleh.')
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs || 5 * 60 * 1000)
+    let res
+    try {
+      res = await fetchImpl(url.toString(), {
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: { 'User-Agent': 'RevinzaBotz-BuildAPK/1.0' }
+      })
+    } catch (e) {
+      clearTimeout(timer)
+      throw new Error(e.name === 'AbortError' ? 'Download zip dari URL timeout.' : `Gagal download zip dari URL: ${e.message}`)
+    }
+    if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+      clearTimeout(timer)
+      if (hop === 5) throw new Error('URL kebanyakan redirect.')
+      const next = parseZipUrl(new URL(res.headers.get('location'), url).toString())
+      if (!next) throw new Error('Redirect URL tidak valid.')
+      url = next
+      continue
+    }
+    try {
+      if (!res.ok) throw new Error(`Gagal download zip dari URL (HTTP ${res.status}).`)
+      const declared = Number(res.headers.get('content-length') || 0)
+      if (declared > maxBytes) {
+        throw new Error(`Zip terlalu besar, maks ${Math.round(maxBytes / 1024 / 1024)} MB.`)
+      }
+      const chunks = []
+      let total = 0
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader()
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          total += value.length
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {})
+            throw new Error(`Zip terlalu besar, maks ${Math.round(maxBytes / 1024 / 1024)} MB.`)
+          }
+          chunks.push(Buffer.from(value))
+        }
+      } else {
+        const buffer = Buffer.from(await res.arrayBuffer())
+        if (buffer.length > maxBytes) {
+          throw new Error(`Zip terlalu besar, maks ${Math.round(maxBytes / 1024 / 1024)} MB.`)
+        }
+        chunks.push(buffer)
+      }
+      const buffer = Buffer.concat(chunks)
+      if (buffer.length < 4 || buffer[0] !== 0x50 || buffer[1] !== 0x4b) {
+        throw new Error('URL itu bukan file zip. Pakai link download langsung .zip, bukan halaman web.')
+      }
+      return buffer
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  throw new Error('URL kebanyakan redirect.')
+}
+
+// Argumen setelah perintah, mis. /buildapk https://.../project.zip
+function argOf(msg) {
+  const text = (msg.text || msg.caption || '').trim()
+  const parts = text.split(/\s+/)
+  return parts.slice(1).join(' ').trim()
+}
+
 // Dokumen zip dari pesan itu sendiri atau pesan yang di-reply.
 function getDocument(msg) {
   if (msg.document) return msg.document
@@ -78,23 +178,33 @@ async function handleBuildApk(msg) {
   }
   if (building.has(chatId)) return reply('Masih ada build berjalan di chat ini, tunggu selesai dulu.')
 
-  const doc = getDocument(msg)
-  if (!doc) {
+  const arg = argOf(msg)
+  const zipUrl = arg ? parseZipUrl(arg.split(/\s+/)[0]) : null
+  if (arg && !zipUrl) {
+    return reply('URL tidak valid. Contoh: /buildapk https://contoh.com/project.zip')
+  }
+  const doc = zipUrl ? null : getDocument(msg)
+  if (!zipUrl && !doc) {
     return reply(
-      'Reply file zip project Flutter dengan /buildapk\n' +
-      'atau kirim zip-nya dengan caption /buildapk.'
+      'Reply file zip project Flutter dengan /buildapk,\n' +
+      'kirim zip-nya dengan caption /buildapk (maks 20 MB),\n' +
+      'atau pakai link: /buildapk https://contoh.com/project.zip (maks 200 MB).'
     )
   }
-  if (!/\.zip$/i.test(doc.file_name || '')) return reply('File harus .zip project Flutter.')
-  if (doc.file_size && doc.file_size > config.limits.maxZipBytes) {
-    return reply(`Zip terlalu besar, maks ${Math.round(config.limits.maxZipBytes / 1024 / 1024)} MB (batas Bot API Telegram).`)
+  if (doc && !/\.zip$/i.test(doc.file_name || '')) return reply('File harus .zip project Flutter.')
+  if (doc && doc.file_size && doc.file_size > config.limits.maxZipBytes) {
+    return reply(
+      `Zip terlalu besar, maks ${Math.round(config.limits.maxZipBytes / 1024 / 1024)} MB (batas Bot API Telegram).\n` +
+      'Upload zip-nya ke hosting lalu pakai: /buildapk <url zip> (maks 200 MB).'
+    )
   }
 
   building.add(chatId)
   try {
-    await reply('Mengunduh dan memeriksa zip...')
-    const buffer = await downloadFile(doc.file_id)
-    const { appName, files } = validateFlutterZip(buffer, config.limits)
+    await reply(zipUrl ? 'Mengunduh zip dari URL (maks 200 MB) dan memeriksa...' : 'Mengunduh dan memeriksa zip...')
+    const buffer = zipUrl ? await downloadUrlZip(zipUrl.toString()) : await downloadFile(doc.file_id)
+    const limits = zipUrl ? { ...config.limits, maxZipBytes: URL_ZIP_MAX_BYTES } : config.limits
+    const { appName, files } = validateFlutterZip(buffer, limits)
     const buildId = `${appName}-${Date.now().toString(36)}`
 
     const gh = new GitHub(config.github)
@@ -147,7 +257,8 @@ async function handleMessage(msg) {
     await sendText(
       msg.chat.id,
       `${config.botName} Build APK\n\n` +
-      '/buildapk - reply zip project Flutter, APK dikirim balik\n' +
+      '/buildapk - reply zip project Flutter (maks 20 MB), APK dikirim balik\n' +
+      '/buildapk <url zip> - build dari link zip langsung (maks 200 MB)\n' +
       '/ping - cek bot hidup',
       msg.message_id
     )
@@ -187,4 +298,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { commandOf, getDocument, handleMessage, handleBuildApk, _setBotUsername: u => { botUsername = u } }
+module.exports = { commandOf, argOf, parseZipUrl, downloadUrlZip, URL_ZIP_MAX_BYTES, getDocument, handleMessage, handleBuildApk, _setBotUsername: u => { botUsername = u } }
