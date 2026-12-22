@@ -1,0 +1,44 @@
+name: Build APK RevinzaBotz
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: ID build dari bot
+        required: true
+      project_path:
+        description: Folder project Flutter di repo
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Flutter pub get
+        working-directory: ${{ inputs.project_path }}
+        run: |
+          chmod +x android/gradlew || true
+          flutter pub get
+
+      - name: Build APK release
+        working-directory: ${{ inputs.project_path }}
+        run: flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.build_id }}
+          path: ${{ inputs.project_path }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
