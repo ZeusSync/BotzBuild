@@ -7,7 +7,7 @@ on:
         description: ID build dari bot
         required: true
       project_path:
-        description: Folder project Flutter di repo
+        description: Folder build di repo (berisi project.zip.part*)
         required: true
 
 jobs:
@@ -15,6 +15,32 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ${{ inputs.project_path }}
+
+      - name: Ekstrak project zip
+        run: |
+          set -e
+          BUILD_DIR="${{ inputs.project_path }}"
+          mkdir -p "$BUILD_DIR/project"
+          if ls "$BUILD_DIR"/project.zip.part* >/dev/null 2>&1; then
+            cat "$BUILD_DIR"/project.zip.part* > /tmp/project.zip
+            unzip -q -o /tmp/project.zip -d "$BUILD_DIR/project"
+          elif [ -f "$BUILD_DIR/project.zip" ]; then
+            unzip -q -o "$BUILD_DIR/project.zip" -d "$BUILD_DIR/project"
+          elif [ -f "$BUILD_DIR/pubspec.yaml" ]; then
+            rsync -a --exclude project "$BUILD_DIR/" "$BUILD_DIR/project/"
+          else
+            echo "project.zip.part* tidak ditemukan di $BUILD_DIR" >&2
+            exit 1
+          fi
+          if [ ! -f "$BUILD_DIR/project/pubspec.yaml" ]; then
+            INNER=$(find "$BUILD_DIR/project" -maxdepth 2 -name pubspec.yaml | head -n 1)
+            test -n "$INNER"
+            INNER_DIR=$(dirname "$INNER")
+            rsync -a --exclude "$(basename "$INNER_DIR")" "$INNER_DIR/" "$BUILD_DIR/project/"
+          fi
+          test -f "$BUILD_DIR/project/pubspec.yaml"
 
       - uses: actions/setup-java@v4
         with:
@@ -27,18 +53,18 @@ jobs:
           cache: true
 
       - name: Flutter pub get
-        working-directory: ${{ inputs.project_path }}
+        working-directory: ${{ inputs.project_path }}/project
         run: |
           chmod +x android/gradlew || true
           flutter pub get
 
       - name: Build APK release
-        working-directory: ${{ inputs.project_path }}
+        working-directory: ${{ inputs.project_path }}/project
         run: flutter build apk --release
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.build_id }}
-          path: ${{ inputs.project_path }}/build/app/outputs/flutter-apk/app-release.apk
+          path: ${{ inputs.project_path }}/project/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
