@@ -2,7 +2,10 @@
 
 Bot Telegram untuk build APK Flutter: kirim zip project Flutter, bot push ke
 repo GitHub `ZeusSync/build-apk`, GitHub Actions build `flutter build apk
---release`, APK dikirim balik ke chat.
+--release`, APK dikirim balik ke chat. Project di-push sebagai satu zip
+(`builds/<build-id>/project.zip.part000`, dipecah per 32 MB bila besar) lalu
+diekstrak workflow, supaya jumlah API call GitHub tetap kecil dan tidak kena
+secondary rate limit walau project berisi ratusan file.
 
 ## Cara pakai
 
