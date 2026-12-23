@@ -1,5 +1,6 @@
 const fs = require('fs')
 const path = require('path')
+const AdmZip = require('adm-zip')
 const config = require('./config')
 const { validateFlutterZip, extractApk } = require('./lib/validate')
 
@@ -9,10 +10,14 @@ const { validateFlutterZip, extractApk } = require('./lib/validate')
 // "GitHub is not a constructor". Dengan ditempel, index.js selalu utuh.
 // Workflow ditempel di sini supaya bot tetap jalan walau folder .github
 // tidak ada di server (pak jordi hanya menarik index.js tiap start).
-const WORKFLOW_YAML = "name: Build APK RevinzaBotz\n\non:\n  workflow_dispatch:\n    inputs:\n      build_id:\n        description: ID build dari bot\n        required: true\n      project_path:\n        description: Folder project Flutter di repo\n        required: true\n\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n\n      - uses: actions/setup-java@v4\n        with:\n          distribution: temurin\n          java-version: '17'\n\n      - uses: subosito/flutter-action@v2\n        with:\n          channel: stable\n          cache: true\n\n      - name: Flutter pub get\n        working-directory: ${{ inputs.project_path }}\n        run: |\n          chmod +x android/gradlew || true\n          flutter pub get\n\n      - name: Build APK release\n        working-directory: ${{ inputs.project_path }}\n        run: flutter build apk --release\n\n      - name: Upload APK\n        uses: actions/upload-artifact@v4\n        with:\n          name: apk-${{ inputs.build_id }}\n          path: ${{ inputs.project_path }}/build/app/outputs/flutter-apk/app-release.apk\n          if-no-files-found: error\n"
+const WORKFLOW_YAML = "name: Build APK RevinzaBotz\n\non:\n  workflow_dispatch:\n    inputs:\n      build_id:\n        description: ID build dari bot\n        required: true\n      project_path:\n        description: Folder build di repo (berisi project.zip.part*)\n        required: true\n\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          sparse-checkout: ${{ inputs.project_path }}\n\n      - name: Ekstrak project zip\n        run: |\n          set -e\n          BUILD_DIR=\"${{ inputs.project_path }}\"\n          mkdir -p \"$BUILD_DIR/project\"\n          if ls \"$BUILD_DIR\"/project.zip.part* >/dev/null 2>&1; then\n            cat \"$BUILD_DIR\"/project.zip.part* > /tmp/project.zip\n            unzip -q -o /tmp/project.zip -d \"$BUILD_DIR/project\"\n          elif [ -f \"$BUILD_DIR/project.zip\" ]; then\n            unzip -q -o \"$BUILD_DIR/project.zip\" -d \"$BUILD_DIR/project\"\n          elif [ -f \"$BUILD_DIR/pubspec.yaml\" ]; then\n            rsync -a --exclude project \"$BUILD_DIR/\" \"$BUILD_DIR/project/\"\n          else\n            echo \"project.zip.part* tidak ditemukan di $BUILD_DIR\" >&2\n            exit 1\n          fi\n          if [ ! -f \"$BUILD_DIR/project/pubspec.yaml\" ]; then\n            INNER=$(find \"$BUILD_DIR/project\" -maxdepth 2 -name pubspec.yaml | head -n 1)\n            test -n \"$INNER\"\n            INNER_DIR=$(dirname \"$INNER\")\n            rsync -a --exclude \"$(basename \"$INNER_DIR\")\" \"$INNER_DIR/\" \"$BUILD_DIR/project/\"\n          fi\n          test -f \"$BUILD_DIR/project/pubspec.yaml\"\n\n      - uses: actions/setup-java@v4\n        with:\n          distribution: temurin\n          java-version: '17'\n\n      - uses: subosito/flutter-action@v2\n        with:\n          channel: stable\n          cache: true\n\n      - name: Flutter pub get\n        working-directory: ${{ inputs.project_path }}/project\n        run: |\n          chmod +x android/gradlew || true\n          flutter pub get\n\n      - name: Build APK release\n        working-directory: ${{ inputs.project_path }}/project\n        run: flutter build apk --release\n\n      - name: Upload APK\n        uses: actions/upload-artifact@v4\n        with:\n          name: apk-${{ inputs.build_id }}\n          path: ${{ inputs.project_path }}/project/build/app/outputs/flutter-apk/app-release.apk\n          if-no-files-found: error\n"
+
+// Workflow yang sudah dipastikan ada di repo, supaya build berikutnya
+// tidak perlu cek lagi (hemat API call).
+const ensuredWorkflows = new Set()
 
 class GitHub {
-  constructor({ token, owner, repo, branch, workflowFile }) {
+  constructor({ token, owner, repo, branch, workflowFile, fetchImpl, sleepImpl, minMutatingGapMs, maxRetries, zipChunkBytes }) {
     if (!token) throw new Error('GITHUB_TOKEN belum diisi di config/env.')
     this.token = token
     this.owner = owner
@@ -20,44 +25,106 @@ class GitHub {
     this.branch = branch || 'main'
     this.workflowFile = workflowFile || 'build-apk.yml'
     this.base = `https://api.github.com/repos/${owner}/${repo}`
+    this.fetchImpl = fetchImpl || fetch
+    this.sleep = sleepImpl || (ms => new Promise(r => setTimeout(r, ms)))
+    // Jeda antar request yang membuat konten. Secondary rate limit GitHub
+    // kena bila >80 request pembuat konten per menit atau banyak request
+    // bersamaan, jadi semua mutasi dibuat sekuensial berjeda >=1 detik.
+    this.minMutatingGapMs = minMutatingGapMs == null ? 1000 : minMutatingGapMs
+    this.maxRetries = maxRetries == null ? 3 : maxRetries
+    // Zip project dipecah per 32 MB supaya satu blob tidak kegedean
+    // (batas file GitHub 100 MB, base64 membengkak 33%).
+    this.zipChunkBytes = zipChunkBytes || 32 * 1024 * 1024
+    this._lastMutatingAt = 0
+  }
+
+  async _pace(method) {
+    if (!method || method === 'GET') return
+    const wait = this._lastMutatingAt + this.minMutatingGapMs - Date.now()
+    if (wait > 0) await this.sleep(wait)
+    this._lastMutatingAt = Date.now()
+  }
+
+  // Berapa lama harus menunggu sebelum retry, dari header GitHub.
+  _retryWaitMs(res, message, attempt, isRateLimit) {
+    const retryAfter = Number(res.headers.get('retry-after'))
+    if (retryAfter > 0) return Math.min(retryAfter, 120) * 1000
+    const reset = Number(res.headers.get('x-ratelimit-reset'))
+    if (isRateLimit && reset > 0) {
+      const ms = reset * 1000 - Date.now()
+      if (ms > 0) return Math.min(ms, 120000)
+    }
+    const backoff = isRateLimit ? [15000, 30000, 60000] : [2000, 5000, 10000]
+    return backoff[Math.min(attempt, backoff.length - 1)]
   }
 
   async api(urlPath, options = {}) {
-    const res = await fetch(urlPath.startsWith('http') ? urlPath : this.base + urlPath, {
-      ...options,
-      headers: {
-        Authorization: `Bearer ${this.token}`,
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(options.headers || {})
+    const method = options.method || 'GET'
+    const { raw, noNetworkRetry, ...fetchOptions } = options
+    for (let attempt = 0; ; attempt++) {
+      await this._pace(method)
+      let res
+      try {
+        res = await this.fetchImpl(urlPath.startsWith('http') ? urlPath : this.base + urlPath, {
+          ...fetchOptions,
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+            ...(options.headers || {})
+          }
+        })
+      } catch (e) {
+        // Error jaringan: retry terbatas, kecuali caller melarang
+        // (dispatch workflow, supaya tidak dobel jalan).
+        if (noNetworkRetry || attempt >= this.maxRetries) throw e
+        await this.sleep([2000, 5000, 10000][Math.min(attempt, 2)])
+        continue
       }
-    })
-    if (options.raw) {
-      if (!res.ok) throw new Error(`GitHub ${res.status}: ${(await res.text()).slice(0, 200)}`)
-      return Buffer.from(await res.arrayBuffer())
+      if (raw) {
+        if (res.ok) return Buffer.from(await res.arrayBuffer())
+      } else if (res.ok) {
+        const text = await res.text()
+        try { return text ? JSON.parse(text) : null } catch { return null }
+      }
+      const text = await res.text().catch(() => '')
+      let data = null
+      try { data = text ? JSON.parse(text) : null } catch { data = null }
+      const message = (data && data.message) || text.slice(0, 200)
+      const isRateLimit = res.status === 429 ||
+        (res.status === 403 && (res.headers.get('retry-after') ||
+          res.headers.get('x-ratelimit-remaining') === '0' ||
+          /rate limit/i.test(message)))
+      const retryable = isRateLimit || res.status >= 500
+      if (!retryable || attempt >= this.maxRetries) {
+        const err = new Error(isRateLimit
+          ? `GitHub ${res.status} kena rate limit, sudah dicoba ulang ${attempt} kali. Tunggu beberapa menit lalu /buildapk lagi. (${message})`
+          : `GitHub ${res.status}: ${message}`)
+        err.status = res.status
+        throw err
+      }
+      await this.sleep(this._retryWaitMs(res, message, attempt, isRateLimit))
     }
-    const text = await res.text()
-    let data = null
-    try { data = text ? JSON.parse(text) : null } catch { data = null }
-    if (!res.ok) {
-      throw new Error(`GitHub ${res.status}: ${(data && data.message) || text.slice(0, 200)}`)
-    }
-    return data
   }
 
   // Pastikan workflow build ada di repo, buat/update bila perlu.
   async ensureWorkflow() {
+    const cacheKey = `${this.owner}/${this.repo}@${this.branch}/${this.workflowFile}`
+    if (ensuredWorkflows.has(cacheKey)) return
     const localPath = path.join(__dirname, '.github', 'workflows', this.workflowFile)
     const content = fs.existsSync(localPath) ? fs.readFileSync(localPath) : Buffer.from(WORKFLOW_YAML)
     const repoPath = `.github/workflows/${this.workflowFile}`
     let sha
     try {
       const existing = await this.api(`/contents/${repoPath}?ref=${this.branch}`)
-      if (Buffer.from(existing.content, 'base64').equals(content)) return
+      if (Buffer.from(existing.content, 'base64').equals(content)) {
+        ensuredWorkflows.add(cacheKey)
+        return
+      }
       sha = existing.sha
     } catch (e) {
-      if (!/GitHub 404/.test(e.message)) throw e
+      if (e.status !== 404) throw e
     }
     await this.api(`/contents/${repoPath}`, {
       method: 'PUT',
@@ -68,27 +135,37 @@ class GitHub {
         ...(sha ? { sha } : {})
       })
     })
+    ensuredWorkflows.add(cacheKey)
   }
 
-  // Push semua file project ke builds/<buildId>/ dalam satu commit.
+  // Push project sebagai SATU zip (dipecah per 32 MB bila besar) ke
+  // builds/<buildId>/project.zip.part000 dst dalam satu commit, lalu
+  // workflow yang mengekstraknya. Cara lama membuat satu blob per file
+  // (205 file = 205 POST bersamaan) dan kena secondary rate limit.
+  // Cara ini totalnya ~6 API call berapa pun jumlah file-nya.
   async pushProject(buildId, files) {
+    const zip = new AdmZip()
+    for (const file of files) zip.addFile(file.path, file.content)
+    const zipBuffer = zip.toBuffer()
+
     const ref = await this.api(`/git/ref/heads/${this.branch}`)
     const headSha = ref.object.sha
     const headCommit = await this.api(`/git/commits/${headSha}`)
 
     const tree = []
-    for (let i = 0; i < files.length; i += 10) {
-      const batch = files.slice(i, i + 10)
-      const blobs = await Promise.all(batch.map(file => this.api('/git/blobs', {
+    const parts = Math.max(1, Math.ceil(zipBuffer.length / this.zipChunkBytes))
+    for (let i = 0; i < parts; i++) {
+      const chunk = zipBuffer.subarray(i * this.zipChunkBytes, (i + 1) * this.zipChunkBytes)
+      const blob = await this.api('/git/blobs', {
         method: 'POST',
-        body: JSON.stringify({ content: file.content.toString('base64'), encoding: 'base64' })
-      })))
-      batch.forEach((file, j) => tree.push({
-        path: `builds/${buildId}/${file.path}`,
-        mode: file.path.endsWith('gradlew') ? '100755' : '100644',
+        body: JSON.stringify({ content: chunk.toString('base64'), encoding: 'base64' })
+      })
+      tree.push({
+        path: `builds/${buildId}/project.zip.part${String(i).padStart(3, '0')}`,
+        mode: '100644',
         type: 'blob',
-        sha: blobs[j].sha
-      }))
+        sha: blob.sha
+      })
     }
 
     const newTree = await this.api('/git/trees', {
@@ -114,17 +191,18 @@ class GitHub {
     for (let attempt = 0; ; attempt++) {
       try {
         await this.api(`/actions/workflows/${this.workflowFile}/dispatches`, {
-      method: 'POST',
-      body: JSON.stringify({
-        ref: this.branch,
-        inputs: { build_id: buildId, project_path: `builds/${buildId}` }
-      })
+          method: 'POST',
+          noNetworkRetry: true,
+          body: JSON.stringify({
+            ref: this.branch,
+            inputs: { build_id: buildId, project_path: `builds/${buildId}` }
+          })
         })
         return
       } catch (e) {
         // Workflow yang baru dibuat kadang belum terdaftar beberapa detik.
-        if (!/GitHub (404|422)/.test(e.message) || attempt >= 5) throw e
-        await new Promise(r => setTimeout(r, 3000))
+        if (![404, 422].includes(e.status) || attempt >= 5) throw e
+        await this.sleep(3000)
       }
     }
   }
@@ -148,7 +226,7 @@ class GitHub {
           return run
         }
       }
-      await new Promise(r => setTimeout(r, pollMs || 10000))
+      await this.sleep(pollMs || 10000)
     }
     throw new Error('Build timeout, cek tab Actions di repo GitHub.')
   }
@@ -158,13 +236,13 @@ class GitHub {
     const artifact = (data.artifacts || []).find(a => a.name === `apk-${buildId}`)
     if (!artifact) throw new Error('Artifact APK tidak ditemukan.')
     // Ikuti redirect manual tanpa meneruskan Authorization ke host signed URL.
-    const res = await fetch(artifact.archive_download_url, {
+    const res = await this.fetchImpl(artifact.archive_download_url, {
       redirect: 'manual',
       headers: { Authorization: `Bearer ${this.token}`, Accept: 'application/vnd.github+json' }
     })
     const location = res.headers.get('location')
     if (location) {
-      const file = await fetch(location)
+      const file = await this.fetchImpl(location)
       if (!file.ok) throw new Error(`Download artifact gagal (${file.status}).`)
       return Buffer.from(await file.arrayBuffer())
     }
@@ -172,7 +250,6 @@ class GitHub {
     return Buffer.from(await res.arrayBuffer())
   }
 }
-
 
 let botUsername = ''
 
